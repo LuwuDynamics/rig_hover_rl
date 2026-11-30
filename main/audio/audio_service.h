@@ -186,6 +186,9 @@ private:
     std::deque<std::unique_ptr<AudioTask>> audio_encode_queue_;
     std::deque<std::unique_ptr<AudioTask>> audio_playback_queue_;
     std::span<const uint8_t> cue_pcm_;
+    // Protected by audio_queue_mutex_; popped frames still belong to the playback pipeline.
+    bool decoding_frame_ = false;
+    bool outputting_frame_ = false;
     // For server AEC
     std::deque<uint32_t> timestamp_queue_;
 

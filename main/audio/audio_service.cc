@@ -332,6 +332,7 @@ void AudioService::AudioOutputTask() {
             break;
         }
 
+        outputting_frame_ = true;
         std::unique_ptr<AudioTask> task;
         if (!audio_playback_queue_.empty()) {
             task = std::move(audio_playback_queue_.front());
@@ -368,10 +369,12 @@ void AudioService::AudioOutputTask() {
         debug_statistics_.playback_count++;
 
         /* Record the timestamp for server AEC */
+        lock.lock();
         if (task->timestamp > 0) {
-            lock.lock();
             timestamp_queue_.push_back(task->timestamp);
         }
+        outputting_frame_ = false;
+        audio_queue_cv_.notify_all();
     }
 
     ESP_LOGW(TAG, "Audio output task stopped");
@@ -392,6 +395,7 @@ void AudioService::OpusCodecTask() {
         /* Decode the audio from decode queue */
         if (!audio_decode_queue_.empty() && audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
             auto packet = std::move(audio_decode_queue_.front());
+            decoding_frame_ = true;
             audio_decode_queue_.pop_front();
             audio_queue_cv_.notify_all();
             lock.unlock();
@@ -442,6 +446,8 @@ void AudioService::OpusCodecTask() {
                 ESP_LOGE(TAG, "Audio decoder is not configured");
                 lock.lock();
             }
+            decoding_frame_ = false;
+            audio_queue_cv_.notify_all();
             debug_statistics_.decode_count++;
         }
         /* Encode the audio to send queue */
@@ -722,7 +728,8 @@ bool AudioService::IsIdle() {
 void AudioService::WaitForPlaybackQueueEmpty() {
     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
     audio_queue_cv_.wait(lock, [this]() { 
-        return service_stopped_ || (cue_pcm_.empty() && audio_decode_queue_.empty() && audio_playback_queue_.empty());
+        return service_stopped_ || (!decoding_frame_ && !outputting_frame_ && cue_pcm_.empty() &&
+                                    audio_decode_queue_.empty() && audio_playback_queue_.empty());
     });
 }
 

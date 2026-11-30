@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.8.8 · 2026-11-30
+
+### 中文
+
+- 开机检查头部舵机（ID 3）和两台轮毂电机，兼容轮毂 ID 1/2 和 11/21。确认三者都有反馈后才允许进入平衡。
+- 开机自检超时后播放故障语音。根据已保存的轮毂编号提示缺少的电机 ID，无法确定编号时播放通用提示。故障语音播完后再继续配网或校准。
+
+### English
+
+- At startup, Hover checks the head servo (ID 3) and both wheel motors. It supports wheel IDs 1/2 and 11/21 and enables balancing once all three devices respond.
+- If the startup check times out, Hover announces the fault. It uses saved wheel IDs to identify a missing motor and plays a general alert when the ID is unknown. The alert finishes before Wi-Fi setup or calibration continues.
+
 ## 3.8.7 · 2026-11-30
 
 ### 中文

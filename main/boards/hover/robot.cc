@@ -195,7 +195,7 @@ void EnterServoCalibration() {
 
 bool FinishServoCalibration() {
     const int16_t position = head_fb_pos;
-    if (position < 0 || position > 3000) {
+    if (!GetMotorBootStatus().head || position < 0 || position > 3000) {
         ESP_LOGE("ROBOT", "invalid servo 3 position %d, calibration not saved", static_cast<int>(position));
         return false;
     }
@@ -239,15 +239,15 @@ bool FinishServoCalibration() {
     return true;
 }
 
-void SetWheelMotorTest(uint8_t id, int speed_percent, uint32_t duration_ms) {
+bool SetWheelMotorTest(uint8_t id, int speed_percent, uint32_t duration_ms) {
     if (id != 11 && id != 21) {
         ESP_LOGW("ROBOT", "invalid wheel motor id %d (only 11/21)", (int)id);
-        return;
+        return false;
     }
     std::lock_guard<std::mutex> lock(motor_control_mutex);
-    if (calibration_active) {
-        ESP_LOGW("ROBOT", "Wheel test ignored during calibration");
-        return;
+    if (calibration_active || !GetMotorBootStatus().ready()) {
+        ESP_LOGW("ROBOT", "Wheel test blocked by calibration or motor startup check");
+        return false;
     }
     if (speed_percent < -100) {
         speed_percent = -100;
@@ -267,6 +267,7 @@ void SetWheelMotorTest(uint8_t id, int speed_percent, uint32_t duration_ms) {
     }
     ESP_LOGW("ROBOT", "wheel motor %d test: speed=%d%% torque=%d duration=%u ms",
              (int)id, speed_percent, (int)torque, (unsigned)duration_ms);
+    return true;
 }
 
 void InitializeController(){
@@ -570,7 +571,7 @@ static void GestureUserMotion() {      // a user move / rotate / stop command: w
 
 bool RobotSetHeadAngle(float degrees) {
     std::lock_guard<std::mutex> lock(motor_control_mutex);
-    if (calibration_active) return false;
+    if (calibration_active || !GetMotorBootStatus().head) return false;
     target_head_pos = Clip(degrees, -75.0f, 75.0f);
     s_gesture_drives_head = false;
     return true;
@@ -1043,14 +1044,17 @@ static void UpdateWheelTorque() {
 }
 
 void robot_control() {
+    const auto motors = GetMotorBootStatus();
+    static bool head_enabled = false;
     static int64_t next_voltage_poll_us = esp_timer_get_time() + kBatteryVoltagePollIntervalUs;
     {
         std::lock_guard<std::mutex> lock(motor_control_mutex);
         if (calibration_active) {
             EnableServo(3, 0);
+            head_enabled = false;
             s_head_cmd_init = false;
             s_head_slewing = false;
-        } else {
+        } else if (motors.head) {
             const int64_t now_us = esp_timer_get_time();
             const float dt_head = (s_head_cmd_us > 0) ? Clip((float)(now_us - s_head_cmd_us) * 1e-6f, 0.001f, 0.05f) : 0.006f;
             s_head_cmd_us = now_us;
@@ -1069,15 +1073,23 @@ void robot_control() {
                 s_head_slewing = fabsf(head_err) > 0.5f;
                 s_head_cmd_deg = target_head_pos;
             }
-            UpdateWheelTorque();
+            if (motors.ready()) {
+                UpdateWheelTorque();
+            } else {
+                GestureStep(now_us, false);
+            }
             WriteByte_P_V(3, short(head_zero_pos - s_head_cmd_deg * 10.0f), (short)rl_head_speed);
+            if (!head_enabled) {
+                EnableServo(3, 1);
+                head_enabled = true;
+            }
         }
     }
     vTaskDelay(pdMS_TO_TICKS(2));
 
     {
         std::lock_guard<std::mutex> lock(motor_control_mutex);
-        if (!calibration_active && (control_mode == 1 || isIMUInit == 1)) {
+        if (motors.ready() && !calibration_active && (control_mode == 1 || isIMUInit == 1)) {
             sendWheelTor(short(tor1), short(tor2));
         } else {
             sendWheelTor(0, 0);

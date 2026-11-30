@@ -31,6 +31,21 @@ int BatteryVoltageSample::LevelPercent() const {
 static portMUX_TYPE s_wheel_mux = portMUX_INITIALIZER_UNLOCKED;
 static int64_t s_wheel1_us = 0;
 static int64_t s_wheel2_us = 0;
+static MotorBootCheck s_boot_check;
+
+void StartMotorBootCheck() {
+    portENTER_CRITICAL(&s_wheel_mux);
+    s_boot_check.Start(esp_timer_get_time());
+    portEXIT_CRITICAL(&s_wheel_mux);
+}
+
+MotorBootStatus GetMotorBootStatus() {
+    portENTER_CRITICAL(&s_wheel_mux);
+    const auto status = s_boot_check.Status(esp_timer_get_time());
+    portEXIT_CRITICAL(&s_wheel_mux);
+    return status;
+}
+
 static uint8_t s_wheel1_id = 0;
 static uint8_t s_wheel2_id = 0;
 
@@ -85,6 +100,7 @@ static void OnBusFrame(uint8_t id, const uint8_t *frame, uint8_t length_field) {
             }
             s_wheel1_us = now_us;
             s_wheel1_id = id;
+            s_boot_check.Observe(id, now_us);
             portEXIT_CRITICAL(&s_wheel_mux);
             last11Pos = temp_pos;
             break;
@@ -109,6 +125,7 @@ static void OnBusFrame(uint8_t id, const uint8_t *frame, uint8_t length_field) {
             }
             s_wheel2_us = now_us;
             s_wheel2_id = id;
+            s_boot_check.Observe(id, now_us);
             portEXIT_CRITICAL(&s_wheel_mux);
             last21Pos = temp_pos;
             break;
@@ -126,6 +143,9 @@ static void OnBusFrame(uint8_t id, const uint8_t *frame, uint8_t length_field) {
             if (em3_decode_state(frame, length_field, &pos, nullptr, nullptr)) {
                 head_fb_pos = pos;
                 q_head = (head_zero_pos - pos) / 10.0f;
+                portENTER_CRITICAL(&s_wheel_mux);
+                s_boot_check.Observe(3, esp_timer_get_time());
+                portEXIT_CRITICAL(&s_wheel_mux);
             }
             break;
         }

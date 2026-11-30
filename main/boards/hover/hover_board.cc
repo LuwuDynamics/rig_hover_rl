@@ -76,6 +76,45 @@ namespace {
         static_cast<size_t>(low_battery_ogg_end - low_battery_ogg_start)
     };
 
+    // CMake embeds these names from the firmware region's boot_audio directory.
+#define HOVER_BOOT_SOUND(name) \
+    extern const char name##_start[] asm("_binary_" #name "_ogg_start"); \
+    extern const char name##_end[] asm("_binary_" #name "_ogg_end"); \
+    const std::string_view name{name##_start, static_cast<size_t>(name##_end - name##_start)}
+    HOVER_BOOT_SOUND(head_3);
+    HOVER_BOOT_SOUND(wheel_1);
+    HOVER_BOOT_SOUND(wheel_2);
+    HOVER_BOOT_SOUND(wheel_11);
+    HOVER_BOOT_SOUND(wheel_21);
+    HOVER_BOOT_SOUND(wheel_unknown);
+    HOVER_BOOT_SOUND(bus_missing);
+#undef HOVER_BOOT_SOUND
+
+    std::string_view WheelFaultPrompt(int id) {
+        switch (id) {
+            case 1: return wheel_1;
+            case 2: return wheel_2;
+            case 11: return wheel_11;
+            case 21: return wheel_21;
+            default: return wheel_unknown;
+        }
+    }
+
+    void AnnounceMotorFault(Application& app, MotorBootStatus status, int saved_ids) {
+        if (!status.head && !status.wheel1 && !status.wheel2) {
+            app.PlaySound(bus_missing);
+            return;
+        }
+        if (!status.head) app.PlaySound(head_3);
+        if (status.wheel1 && status.wheel2) return;
+        if (!status.MatchesSavedWheels(saved_ids)) {
+            app.PlaySound(wheel_unknown);
+            return;
+        }
+        if (!status.wheel1) app.PlaySound(WheelFaultPrompt(saved_ids >> 8));
+        if (!status.wheel2) app.PlaySound(WheelFaultPrompt(saved_ids & 0xff));
+    }
+
     class LowBatteryReminder {
     public:
         bool Update(const BatteryVoltageSample& sample, int64_t now_us) {
@@ -185,7 +224,7 @@ private:
     int64_t button_press_start_time_ = 0;  // 鎸夐敭鎸変笅鏃堕棿鎴?
     esp_timer_handle_t long_press_timer_ = nullptr;  // 长按检测定时器
     bool nvs_reset_emotion_shown_ = false;  // 鏄惁宸叉樉绀?nvs_reset 琛ㄦ儏
-    bool agent_configured_ = true;          // 服务端是否已配置智能体（激活回调更新）
+    std::atomic<bool> agent_configured_{true};          // 服务端是否已配置智能体（激活回调更新）
 
     // 瑙︽懜闀挎寜 / 鏍囧畾妯″紡鐘舵€?
     int64_t touch_press_start_time_ = 0;
@@ -195,6 +234,8 @@ private:
     std::atomic<bool> touch_long_press_active_{false};
     bool calibration_warning_played_ = false;
     std::atomic<bool> startup_calibration_pending_{false};
+    std::atomic<bool> wait_for_calibration_head_{false};
+    std::atomic<bool> network_before_calibration_{false};
     std::atomic<bool> calibration_mode_{false};
     std::atomic<bool> servo_calibration_ready_{false};  // 3 鍙疯埖鏈哄凡鍒?1500 骞跺嵏鍔?
     bool suppress_touch_release_ = false;
@@ -547,7 +588,13 @@ private:
         if (display_) {
             display_->SetEmotionOverride(nullptr, false);
             const bool reconnect = startup && !SsidManager::GetInstance().GetSsidList().empty();
-            ShowLaunchOverlay(3000, reconnect ? "scanning" : "wificonfig");
+            if (network_before_calibration_.exchange(false)) {
+                const auto state = Application::GetInstance().GetDeviceState();
+                display_->SetEmotion(state == kDeviceStateWifiConfiguring || state == kDeviceStateActivating ||
+                                     !agent_configured_ ? "wificonfig" : "neutral");
+            } else {
+                ShowLaunchOverlay(3000, reconnect ? "scanning" : "wificonfig");
+            }
         }
         HideCalibrationProgress();
         Application::GetInstance().PlaySound(Lang::Sounds::OGG_CALIBRATION_EXIT());
@@ -676,9 +723,6 @@ private:
         uart_set_pin(UART_NUM_2, MOTOR_UART_TX_PIN, MOTOR_UART_RX_PIN, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
         if (startup_calibration_pending_) {
             EnterServoCalibration();
-        } else {
-            WriteByte_P_V(3, head_zero_pos, 1300);
-            EnableServo(3, 1);
         }
     }
 
@@ -981,7 +1025,7 @@ private:
             }), [this](const PropertyList& properties) -> ReturnValue {
                 int angle = properties["angle"].value<int>();
                 ESP_LOGI(TAG, "SetHeadAngle called with angle=%d", angle);
-                if (!RobotSetHeadAngle(angle)) return std::string("正在标定，头部舵机已卸力");
+                if (!RobotSetHeadAngle(angle)) return std::string("头部舵机未就绪或正在标定");
                 return true;
             });
 
@@ -1123,7 +1167,8 @@ private:
                 }
                 int speed = properties["speed"].value<int>();
                 int seconds = properties["seconds"].value<int>();
-                SetWheelMotorTest((uint8_t)id, speed, (uint32_t)seconds * 1000);
+                if (!SetWheelMotorTest((uint8_t)id, speed, (uint32_t)seconds * 1000))
+                    return std::string("电机自检未通过或正在标定");
                 return std::to_string(id) + "号电机 " + std::to_string(speed) + "%，"
                      + std::to_string(seconds) + "秒";
             });
@@ -1182,6 +1227,8 @@ private:
         auto& app = Application::GetInstance();
         auto& audio = app.GetAudioService();
         LowBatteryReminder battery_reminder;
+        bool boot_passed = false;
+        int saved_ids = Settings("hover").GetInt("wheel_ids", 0);
         while (true) {
             bool played_stand_cue = false;
             if (audio.IsRunning()) {
@@ -1191,6 +1238,31 @@ private:
                 }
             } else {
                 vTaskDelay(pdMS_TO_TICKS(100));
+            }
+            if (wait_for_calibration_head_ && GetMotorBootStatus().head &&
+                wait_for_calibration_head_.exchange(false)) {
+                EnterCalibrationMode();
+            }
+            if (!boot_passed) {
+                const auto motors = GetMotorBootStatus();
+                if (motors.wheel1 && motors.wheel2) {
+                    const int ids = (motors.wheel1 << 8) | motors.wheel2;
+                    if (ids != saved_ids) {
+                        nvs_handle_t handle;
+                        esp_err_t err = nvs_open("hover", NVS_READWRITE, &handle);
+                        if (err == ESP_OK) {
+                            err = nvs_set_i32(handle, "wheel_ids", ids);
+                            if (err == ESP_OK) err = nvs_commit(handle);
+                            nvs_close(handle);
+                        }
+                        if (err != ESP_OK) ESP_LOGW(TAG, "Saving wheel IDs: %s", esp_err_to_name(err));
+                        saved_ids = ids;
+                    }
+                }
+                boot_passed = motors.ready();
+                if (boot_passed) {
+                    ESP_LOGI(TAG, "Motor startup check passed: IDs %u, %u, 3", motors.wheel1, motors.wheel2);
+                }
             }
             const auto sample = GetBatteryVoltageSample();
             const int64_t now_us = esp_timer_get_time();
@@ -1250,8 +1322,7 @@ public:
 
         InitializeBootButton();
         
-        // IMU 鍒濆鍖?
-        imu_init();
+        StartMotorBootCheck();
 
         // 鏈哄櫒浜烘帶鍒朵换鍔?
         xTaskCreatePinnedToCore([](void* arg) {
@@ -1271,6 +1342,9 @@ public:
             vTaskDelete(NULL);
         }, "motor_rx_task", 4096, this, 12, &motor_rx_task_handle_, 1);
         ESP_LOGI(TAG, "Robot control tasks created");
+
+        // IMU setup can proceed while the control and RX tasks probe the motor bus.
+        imu_init();
 
         xTaskCreatePinnedToCore([](void* arg) {
             (void)arg;
@@ -1336,6 +1410,21 @@ public:
     }
 
     virtual void OnStartup() override {
+        // Network setup and calibration can play prompts or reset the decoder. Finish
+        // the boot report on the startup thread before either is allowed to start.
+        auto motors = GetMotorBootStatus();
+        while (!motors.ready() && !motors.timed_out) {
+            vTaskDelay(pdMS_TO_TICKS(25));
+            motors = GetMotorBootStatus();
+        }
+        if (!motors.ready()) {
+            ESP_LOGW(TAG, "Motor startup timeout probing 1/11, 2/21, 3: confirmed %u, %u, %u (0=missing)",
+                     motors.wheel1, motors.wheel2, motors.head);
+            auto& app = Application::GetInstance();
+            AnnounceMotorFault(app, motors, Settings("hover").GetInt("wheel_ids", 0));
+            app.GetAudioService().WaitForPlaybackQueueEmpty();
+            ESP_LOGW(TAG, "Motor fault prompt finished; resuming startup");
+        }
         xTaskCreate([](void* arg) {
             static_cast<HoverBoard*>(arg)->RunPromptTask();
         }, "hover_prompts", 3072, this, 3, &prompt_task_);
@@ -1349,6 +1438,18 @@ public:
     void CheckCalibration(Display*, AudioService&) override {
         if (!startup_calibration_pending_) {
             return;
+        }
+        // A missing servo cannot be calibrated. Let Wi-Fi setup and offline diagnostics
+        // continue; the prompt task opens calibration when valid position feedback returns.
+        for (;;) {
+            const auto motors = GetMotorBootStatus();
+            if (motors.head) break;
+            if (motors.timed_out) {
+                network_before_calibration_ = true;
+                wait_for_calibration_head_ = true;
+                return;
+            }
+            vTaskDelay(pdMS_TO_TICKS(25));
         }
         EnterCalibrationMode();
         while (startup_calibration_pending_) {

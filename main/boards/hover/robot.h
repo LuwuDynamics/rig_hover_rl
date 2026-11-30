@@ -46,7 +46,7 @@ void EnterServoCalibration();    // 轮毂零扭矩，头部舵机卸力
 bool FinishServoCalibration();   // 保存当前位置为中位并恢复力矩
 
 // 11/21 号轮毂电机独立测试控制（speed_percent: -100..100，duration_ms=0 停止）
-void SetWheelMotorTest(uint8_t id, int speed_percent, uint32_t duration_ms);
+bool SetWheelMotorTest(uint8_t id, int speed_percent, uint32_t duration_ms);
 extern volatile int16_t motor11_test_torque;
 extern volatile int16_t motor21_test_torque;
 extern volatile int64_t motor11_test_until_us;

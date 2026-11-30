@@ -3,6 +3,7 @@
 
 /* Hover 组态：云台 EM3（ID=3）+ 轮毂 KP4012。协议见 em3.h / kp4012.h */
 
+#include "motor_boot_check.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <driver/uart.h>
@@ -15,6 +16,8 @@ void ReadServoVoltage(uint8_t ID);
 void ReadWheelState(uint8_t readID);
 void sendWheelTor(short tor1, short tor2);
 void motor_rx();
+void StartMotorBootCheck();
+MotorBootStatus GetMotorBootStatus();
 // Consistent snapshot of the wheel odometry (wheel1_x / wheel2_x, forward positive, 1024 counts per turn) and of the time
 // (esp_timer, us) each wheel's state frame was last received (0 = never). Used by the RL controller to differentiate positions.
 void GetWheelSnapshot(float* x1, float* x2, int64_t* us1, int64_t* us2);
