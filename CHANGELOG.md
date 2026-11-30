@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.8.7 · 2026-11-30
+
+### 中文
+
+- 检测到左右轮电机后，轮速反馈的轮询周期从约 39 毫秒缩短到 19.5 毫秒。任一轮超过 1 秒未回应时，重新扫描支持的电机 ID。
+- RL 平衡控制按实际轮速反馈间隔调整滤波，并调整了低速时克服电机静摩擦的补偿。
+- 检测到持续高频颤振时，逐步降低两轮同向的力矩响应和静摩擦补偿。机身倾角超过 12° 时保留当前衰减量。
+
+### English
+
+- Once both wheel motors are detected, Hover polls each wheel about every 19.5 ms, up from once every 39 ms. If either wheel stops responding for more than a second, Hover scans the supported motor IDs again.
+- The RL balance controller adjusts wheel-speed filtering to the time between readings and uses revised static-friction compensation at low speeds.
+- When Hover detects sustained high-frequency chatter, it gradually reduces the torque response shared by both wheels and the static-friction compensation. It holds the current attenuation when body tilt exceeds 12°.
+
 ## 3.8.6 · 2026-11-27
 
 ### 中文

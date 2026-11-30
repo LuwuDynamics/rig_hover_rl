@@ -18,6 +18,9 @@ void motor_rx();
 // Consistent snapshot of the wheel odometry (wheel1_x / wheel2_x, forward positive, 1024 counts per turn) and of the time
 // (esp_timer, us) each wheel's state frame was last received (0 = never). Used by the RL controller to differentiate positions.
 void GetWheelSnapshot(float* x1, float* x2, int64_t* us1, int64_t* us2);
+// Returns true if both wheel motors have responded within the last second and writes their active bus IDs
+// ({1,2} legacy or {11,21} KP4012) to *id1 / *id2. Returns false while probing or after a stale timeout.
+bool GetActiveWheelIds(uint8_t* id1, uint8_t* id2);
 
 inline constexpr int64_t kBatteryVoltagePollIntervalUs = 1000000;
 

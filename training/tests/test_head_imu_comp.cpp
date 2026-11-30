@@ -244,6 +244,93 @@ int main() {
         assert(gbe.bx() == saved_x);
     }
 
+    // 7) Time-constant wheel velocity EMA: polling rate invariance (19 ms vs 39 ms) & single-count ripple suppression.
+    {
+        auto run_wheel_step = [](int64_t poll_us, float speed_m_s, float tau_s) {
+            hover_rl::RlController rl;
+            rl.cfg.wheel_tau_s = tau_s;
+            rl.reset();
+            int64_t now = 1000000;
+            int64_t last_w = now;
+            float cnt = 0.0f;
+            hover_rl::Output last_out;
+            // Seed + step for 0.14 s (~2 * tau)
+            for (int k = 0; k < 25; ++k) {
+                hover_rl::Signals s;
+                s.now_us = now;
+                s.imu_ok = true;
+                if (now - last_w >= poll_us) {
+                    const float dt_w = (float)(now - last_w) * 1e-6f;
+                    cnt += (speed_m_s * dt_w) / hover_rl::RlController::kMetersPerCount;
+                    last_w = now;
+                }
+                s.wheel1_counts = s.wheel2_counts = cnt;
+                s.wheel1_us = s.wheel2_us = last_w;
+                last_out = rl.step(s);
+                now += 6500;
+            }
+            return last_out.v_wheel;
+        };
+        const float v_19ms = run_wheel_step(19500, 0.10f, 0.070f);
+        const float v_39ms = run_wheel_step(39000, 0.10f, 0.070f);
+        assert(v_19ms > 0.065f && v_19ms < 0.098f);
+        assert(v_39ms > 0.065f && v_39ms < 0.098f);
+        assert(fabsf(v_19ms - v_39ms) < 0.012f);  // consistent time-constant across 2x polling rate change
+    }
+
+    // 8) Spectral-ratio chatter guard: ignores 1 Hz stick-slip, catches sustained 12 Hz chatter, freezes on large tilt.
+    {
+        hover_rl::RlController rl;
+        rl.reset();
+        int64_t now = 1000000;
+        const float dt = 0.0065f;
+        // 8a) Low-frequency 1.0 Hz stick-slip oscillation (±4 deg pitch, ±25 dps dq) for 2.5 s -> att must stay 0.
+        for (int k = 0; k < 400; ++k) {
+            const float t = k * dt;
+            hover_rl::Signals s;
+            s.now_us = now;
+            s.imu_ok = true;
+            s.pitch_deg = 4.0f * sinf(2.0f * 3.1415926f * 1.0f * t);
+            s.dq_dps = 25.13f * cosf(2.0f * 3.1415926f * 1.0f * t);
+            s.wheel1_us = s.wheel2_us = now;
+            rl.step(s);
+            now += 6500;
+        }
+        assert(rl.chatterAttenuation() == 0.0f);
+
+        // 8b) High-frequency 12 Hz chatter (±0.6 deg pitch, ±45 dps dq) for 2.0 s -> att must ramp up cleanly.
+        for (int k = 0; k < 310; ++k) {
+            const float t = k * dt;
+            hover_rl::Signals s;
+            s.now_us = now;
+            s.imu_ok = true;
+            s.pitch_deg = 0.6f * sinf(2.0f * 3.1415926f * 12.0f * t);
+            s.dq_dps = 45.2f * cosf(2.0f * 3.1415926f * 12.0f * t);
+            s.wheel1_us = s.wheel2_us = now;
+            rl.step(s);
+            now += 6500;
+        }
+        const float att_chatter = rl.chatterAttenuation();
+        assert(att_chatter > 0.35f);
+
+        // 8c) Big push tilt (18 deg) -> att must stay frozen (neither ramp up nor drop to 0).
+        for (int k = 0; k < 40; ++k) {
+            hover_rl::Signals s;
+            s.now_us = now;
+            s.imu_ok = true;
+            s.pitch_deg = 18.0f;
+            s.dq_dps = 0.0f;
+            s.wheel1_us = s.wheel2_us = now;
+            rl.step(s);
+            now += 6500;
+        }
+        assert(fabsf(rl.chatterAttenuation() - att_chatter) < 1e-5f);
+
+        // 8d) reset() clears chatter attenuation cleanly.
+        rl.reset();
+        assert(rl.chatterAttenuation() == 0.0f);
+    }
+
     std::printf("test_head_imu_comp: ALL PASSED\n");
     return 0;
 }

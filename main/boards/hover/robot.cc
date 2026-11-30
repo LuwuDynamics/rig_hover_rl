@@ -1087,21 +1087,40 @@ void robot_control() {
 
     {
         std::lock_guard<std::mutex> lock(motor_control_mutex);
-        // Keep polling the head position so the touch can save the adjusted center.
-        if (rx_index == 0) {
-            ReadWheelState(1);
-        } else if (rx_index == 1) {
-            ReadWheelState(2);
-        } else if (rx_index == 2) {
-            ReadWheelState(11);
-        } else if (rx_index == 3) {
-            ReadWheelState(21);
-        } else if (rx_index == 5 && esp_timer_get_time() >= next_voltage_poll_us) {
-            // Use the second head-servo slot so the voltage read adds no bus transaction.
-            ReadServoVoltage(3);
-            next_voltage_poll_us = esp_timer_get_time() + kBatteryVoltagePollIntervalUs;
+        uint8_t w1_id = 0, w2_id = 0;
+        if (GetActiveWheelIds(&w1_id, &w2_id)) {
+            // Once both active wheel IDs are detected ({1,2} or {11,21}), skip the 2 unused slots
+            // so each wheel is polled every 3 ticks (~19 ms / 52 Hz) instead of every 6 ticks (~39 ms / 26 Hz),
+            // cutting wheel-velocity phase lag and quantization jitter in half with zero extra bus traffic.
+            const int slot = rx_index % 3;
+            if (slot == 0) {
+                ReadWheelState(w1_id);
+            } else if (slot == 1) {
+                ReadWheelState(w2_id);
+            } else if (esp_timer_get_time() >= next_voltage_poll_us) {
+                // Borrow one head-servo slot once per second so voltage reads add no bus transaction.
+                ReadServoVoltage(3);
+                next_voltage_poll_us = esp_timer_get_time() + kBatteryVoltagePollIntervalUs;
+            } else {
+                ReadMotorState(3);
+            }
         } else {
-            ReadMotorState(3);
+            // Keep polling all candidate wheel IDs ({1,2,11,21}) and the head servo until detected.
+            if (rx_index == 0) {
+                ReadWheelState(1);
+            } else if (rx_index == 1) {
+                ReadWheelState(2);
+            } else if (rx_index == 2) {
+                ReadWheelState(11);
+            } else if (rx_index == 3) {
+                ReadWheelState(21);
+            } else if (rx_index == 5 && esp_timer_get_time() >= next_voltage_poll_us) {
+                // Use the second head-servo slot so the voltage read adds no bus transaction.
+                ReadServoVoltage(3);
+                next_voltage_poll_us = esp_timer_get_time() + kBatteryVoltagePollIntervalUs;
+            } else {
+                ReadMotorState(3);
+            }
         }
     }
     vTaskDelay(pdMS_TO_TICKS(2));

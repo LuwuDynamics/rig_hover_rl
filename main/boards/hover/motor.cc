@@ -31,6 +31,8 @@ int BatteryVoltageSample::LevelPercent() const {
 static portMUX_TYPE s_wheel_mux = portMUX_INITIALIZER_UNLOCKED;
 static int64_t s_wheel1_us = 0;
 static int64_t s_wheel2_us = 0;
+static uint8_t s_wheel1_id = 0;
+static uint8_t s_wheel2_id = 0;
 
 void GetWheelSnapshot(float* x1, float* x2, int64_t* us1, int64_t* us2) {
     portENTER_CRITICAL(&s_wheel_mux);
@@ -39,6 +41,24 @@ void GetWheelSnapshot(float* x1, float* x2, int64_t* us1, int64_t* us2) {
     *us1 = s_wheel1_us;
     *us2 = s_wheel2_us;
     portEXIT_CRITICAL(&s_wheel_mux);
+}
+
+bool GetActiveWheelIds(uint8_t* id1, uint8_t* id2) {
+    constexpr int64_t kWheelIdFreshUs = 1000000;  // 1 s freshness timeout -> falls back to full scan
+    const int64_t now_us = esp_timer_get_time();
+    portENTER_CRITICAL(&s_wheel_mux);
+    const uint8_t w1 = s_wheel1_id;
+    const uint8_t w2 = s_wheel2_id;
+    const int64_t t1 = s_wheel1_us;
+    const int64_t t2 = s_wheel2_us;
+    portEXIT_CRITICAL(&s_wheel_mux);
+    if (w1 == 0 || w2 == 0 || t1 == 0 || t2 == 0 ||
+        (now_us - t1) > kWheelIdFreshUs || (now_us - t2) > kWheelIdFreshUs) {
+        return false;
+    }
+    *id1 = w1;
+    *id2 = w2;
+    return true;
 }
 
 static float K_V = 60.0f * 3.1413f / 1024.0f;
@@ -64,6 +84,7 @@ static void OnBusFrame(uint8_t id, const uint8_t *frame, uint8_t length_field) {
                 wheel1_x += temp_pos - last11Pos;
             }
             s_wheel1_us = now_us;
+            s_wheel1_id = id;
             portEXIT_CRITICAL(&s_wheel_mux);
             last11Pos = temp_pos;
             break;
@@ -87,6 +108,7 @@ static void OnBusFrame(uint8_t id, const uint8_t *frame, uint8_t length_field) {
                 wheel2_x -= temp_pos - last21Pos;
             }
             s_wheel2_us = now_us;
+            s_wheel2_id = id;
             portEXIT_CRITICAL(&s_wheel_mux);
             last21Pos = temp_pos;
             break;

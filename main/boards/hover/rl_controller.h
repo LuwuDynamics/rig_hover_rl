@@ -94,8 +94,10 @@ struct Output {
 struct Config {
     bool wheel1_is_left = true;        // 轮 1（tor1）对策略来说是左轮。由偏航回路符号推出，若实机转向反了就设成 false
     float ramp_s = 0.25f;              // 起步后输出线性放开的时间
-    float wheel_alpha = 0.35f;         // 轮速 EMA 的新样本权重。训练时用的是“瞬时速度 + 0.7/0.3 EMA”；位置差分本身多 T/2 的延迟，
-                                       // 所以权重取 0.35 让总延迟与训练一致（仿真对比见 docs/INTEGRATION.md）
+    float wheel_alpha = 0.35f;         // 固定 EMA 权重（仅在 wheel_tau_s <= 0 时使用）
+    float wheel_tau_s = 0.070f;        // 轮速 EMA 时间常数 [s]（> 0 时按 alpha = dtw / (wheel_tau_s + dtw) 计算）：
+                                       // 2× 轮询（~19 ms）时 alpha≈0.21 压平单计数阶梯跳变，丢帧/39 ms 时自动放大到 ≈0.36，
+                                       // 保持轮速延迟与截止频率对轮询周期与丢帧不变。
     float yaw_guard_rad_s = 18.0f;     // 偏航角速度保护阈值（策略自己在静摩擦“打滑”时会冲到 10+ rad/s，所以不能设得太紧）
     float nav_deadband_m = 0.005f;     // 位置外环死区：轮子有静摩擦，没有死区会在目标附近来回“打摆”（站立俯仰抖动 1.4° -> 1.1°）
     float nav_deadband_yaw_deg = 0.0f; // 航向外环死区
@@ -108,12 +110,20 @@ struct Config {
     // （真机 144 s：俯仰 ±0.5°，轮速 ±1.3 cm/s，位置 ±5 mm）。在输出力矩的方向上加 dz_comp * tanh(u / dz_tau)（奇函数，零附近连续）。
     // 仿真（48 台随机机器人）：站着的抖动 俯仰 0.83° → 0.54°、轮速 1.9 → 1.2 cm/s、位置来回 29 → 19 mm；被推之后的恢复不变差（0/48 摔倒，位置游走 131 → 119 mm）；
     // 补偿量 20 起力矩抖动明显变大、最差十分之一的机器人（摩擦小的）变差。0 = 关。起步斜坡期间按斜坡比例加。
-    float dz_comp = 6.0f;              // [指令单位]；调试页变量 27。仿真里 12 最好，真机上 6 和 12 的位置/俯仰抖动一样（降到不补偿的 1/2–1/3），6 的力矩抖动最小（20 对 31）
-    float dz_tau = 6.0f;               // [指令单位]
-    // 补偿只跟随力矩需求的“慢”部分：真机高速记录里（/api/trace）补偿开着时有时会出现一个 15–25 Hz 的极限环（力矩 ±17 个单位，补偿 12 时 ±35，补偿 6 约 10–20% 的时间），
-    // 是补偿在零附近的陡峭增益 + 电机/传感器延迟形成的；补偿关掉时没有，补偿 + 力矩死区 10 也没有但慢晃更大。把补偿的输入先低通 dz_lpf_ms：
-    // 17 Hz 处的环路增益衰减到约 0.3，慢的静摩擦挣脱（约 1.2 Hz）不受影响。0 = 不滤波（第六、七版的行为）。
-    float dz_lpf_ms = 30.0f;           // [ms]；调试页变量 31
+    float dz_comp = 10.0f;             // [指令单位]；调试页变量 27。配合 dz_tau=12 / dz_lpf_ms=80（零点斜率 0.83 < 原 1.0，15 Hz 衰减 2.7×）兼顾静摩擦慢摆抑制与高频安静
+    float dz_tau = 12.0f;              // [指令单位]
+    // 补偿只跟随力矩需求的“慢”部分：低通 80 ms（fc≈2.0 Hz），既显著衰减 10–20 Hz 频段避免相移放大，
+    // 又不会像 150 ms 那样在 1.0–1.2 Hz 静摩擦挣脱频段引入过大相位滞后导致原地前后慢移。0 = 不滤波。
+    float dz_lpf_ms = 80.0f;           // [ms]；调试页变量 31
+    // 自适应高频颤振抑制（Layer 3 兜底保护）：
+    // 仅当共模力矩与俯仰角速度同时出现高频主导极限环（> 5 Hz 分量占交流能量比例 > chatter_ratio_min）时，
+    // 对共模交流分量做零相位滞后的比例增益衰减（保留慢变 DC 平衡偏置，并同步退回死区补偿）。
+    // 正常机身、粘滞静摩擦（0.5–1.5 Hz，ratio≈0.13–0.20）、大推扰与行走转向均不触发（att=0）。
+    float chatter_max_cut = 0.55f;       // 最大共模交流增益衰减比例（0 = 关；0.55 表示最低保留 0.45× 交流增益）
+    float chatter_ratio_min = 0.52f;     // 高频占比触发阈值：c_hf_env / (c_hf_env + c_lf_env + 8)
+    float chatter_c_hf_min = 8.0f;       // 共模高频力矩包络阈值 [指令单位]
+    float chatter_dq_hf_min = 1.8f;      // 俯仰角速度高频包络阈值 [deg/s]
+    float chatter_pitch_max_deg = 12.0f; // 超过此倾角时冻结衰减值（避免推扰瞬态误增，也不丢弃已补偿的高 kt 增益）
     // 补偿只加在共模（平衡）分量上，不碰差模（转向）分量：补偿每个轮子会让静摩擦挣脱的“急转”更猛（仿真转向峰值角速度 3.2 → 3.7 rad/s，转圈 2.9 → 3.6）。
     // 试过但在真机上没有用、已经删掉的办法（详见 docs/INTEGRATION.md 10.8 / 10.9）：力矩死区（压得住 17 Hz 颤抖，但慢晃更大）、力矩低通、俯仰角速度低通、差模变化率限制、站稳后力矩归零的“保持”（零力矩下俯仰以 1–2°/s 漂移，留不住）。
     float diff_cap = 80.0f;            // 差模分量的幅度上限 [指令单位]；0 = 不限。压低静摩擦挣脱后的“急转”：真机 −90° 方向峰值 4.7–5.1 -> 3.3–3.7 rad/s（70：2.5–2.8，60 开始冲过目标）；
@@ -213,6 +223,8 @@ public:
         settle_until_us_ = 0;
         settle_calm_t_ = 0.0f;
         cl_ = 0.0f;
+        chatter_init_ = false;
+        c_slow_ = c_dc_ = c_hf_env_ = c_lf_env_ = dq_lp_ = dq_hf_env_ = chatter_att_ = 0.0f;
         stood_ = false;
         stand_since_us_ = 0;
         q_head_seen_ = false;
@@ -264,9 +276,9 @@ public:
         }
         dt = clampf(dt, 0.003f, 0.012f);
 
-        // ---- 轮速：每个轮子在自己的刷新时刻用编码器差分，再做 EMA
-        updateWheel(s.wheel1_counts, s.wheel1_us, w1_cnt_, w1_us_, w1_seen_, v1_f_, cfg.wheel_alpha);
-        updateWheel(s.wheel2_counts, s.wheel2_us, w2_cnt_, w2_us_, w2_seen_, v2_f_, cfg.wheel_alpha);
+        // ---- 轮速：每个轮子在自己的刷新时刻用编码器差分，再做时间常数 EMA
+        updateWheel(s.wheel1_counts, s.wheel1_us, w1_cnt_, w1_us_, w1_seen_, v1_f_, cfg.wheel_alpha, cfg.wheel_tau_s);
+        updateWheel(s.wheel2_counts, s.wheel2_us, w2_cnt_, w2_us_, w2_seen_, v2_f_, cfg.wheel_alpha, cfg.wheel_tau_s);
         if (!w1_seen_ || !w2_seen_ || (float)(s.now_us - s.wheel1_us) * 1e-6f > kWheelStaleS ||
             (float)(s.now_us - s.wheel2_us) * 1e-6f > kWheelStaleS) {
             stand_since_us_ = 0;
@@ -407,6 +419,46 @@ public:
             pol.left = common - diff;
             pol.right = common + diff;
         }
+        if (started_us_ == 0) started_us_ = s.now_us;
+        const float ramp = clampf(cfg.ramp_s > 0.0f ? (float)(s.now_us - started_us_) * 1e-6f / cfg.ramp_s : 1.0f, 0.0f, 1.0f);
+        if (cfg.chatter_max_cut > 0.0f) {
+            float common = 0.5f * (pol.left + pol.right);
+            const float diff = 0.5f * (pol.right - pol.left);
+            if (!chatter_init_) {
+                c_slow_ = common;
+                c_dc_ = common;
+                dq_lp_ = s.dq_dps;
+                chatter_init_ = true;
+            } else {
+                // 5 Hz 频段分离（tau=32 ms）+ 0.3 Hz 慢直流平衡偏置（tau=500 ms）
+                c_slow_ += (common - c_slow_) * dt / (0.032f + dt);
+                c_dc_ += (common - c_dc_) * dt / (0.50f + dt);
+                const float c_hf = common - c_slow_;
+                const float c_lf = c_slow_ - c_dc_;
+                const float a_env = dt / (0.30f + dt);
+                c_hf_env_ += (fabsf(c_hf) - c_hf_env_) * a_env;
+                c_lf_env_ += (fabsf(c_lf) - c_lf_env_) * a_env;
+                dq_lp_ += (s.dq_dps - dq_lp_) * dt / (0.025f + dt);
+                dq_hf_env_ += (fabsf(s.dq_dps - dq_lp_) - dq_hf_env_) * a_env;
+                if (ramp >= 0.99f && fabsf(pitch_rel_deg) < cfg.chatter_pitch_max_deg && fabsf(r_cmd) < 0.25f) {
+                    const float ratio = c_hf_env_ / (c_hf_env_ + c_lf_env_ + 8.0f);
+                    if (ratio > cfg.chatter_ratio_min &&
+                        c_hf_env_ > cfg.chatter_c_hf_min &&
+                        dq_hf_env_ > cfg.chatter_dq_hf_min) {
+                        chatter_att_ = fminf(1.0f, chatter_att_ + dt * 0.8f);
+                    } else if (c_hf_env_ < 3.0f && dq_hf_env_ < 0.8f) {
+                        chatter_att_ = fmaxf(0.0f, chatter_att_ - dt * 0.04f);
+                    }
+                    // 滞回保持带：颤振被压平但未完全归零时稳住当前衰减量，避免“呼吸”往复
+                }
+            }
+            if (chatter_att_ > 0.0f) {
+                const float cut = clampf(cfg.chatter_max_cut * chatter_att_, 0.0f, 0.75f);
+                common = c_dc_ + (1.0f - cut) * (common - c_dc_);
+                pol.left = common - diff;
+                pol.right = common + diff;
+            }
+        }
         if (cfg.assist_start_deg > 0.0f && cfg.assist_gain > 0.0f) {
             const float lean = pitch_rel_deg + cfg.assist_tau_s * s.dq_dps;
             const float over = fabsf(lean) - cfg.assist_start_deg;
@@ -419,8 +471,6 @@ public:
                 pol.right = common + diff;
             }
         }
-        if (started_us_ == 0) started_us_ = s.now_us;
-        const float ramp = clampf(cfg.ramp_s > 0.0f ? (float)(s.now_us - started_us_) * 1e-6f / cfg.ramp_s : 1.0f, 0.0f, 1.0f);
         o.left = pol.left * ramp;
         o.right = pol.right * ramp;
         o.pitch_rad = in.pitch_rad;
@@ -489,7 +539,7 @@ public:
             cl_ = c;
         }
         if (cfg.dz_comp > 0.0f && cfg.dz_tau > 0.0f) {
-            c += cfg.dz_comp * ramp * tanhf(cl_ / cfg.dz_tau);
+            c += cfg.dz_comp * ramp * (1.0f - chatter_att_) * tanhf(cl_ / cfg.dz_tau);
         }
         const float l = clampf(c - d, -1000.0f, 1000.0f);
         const float r = clampf(c + d, -1000.0f, 1000.0f);
@@ -501,6 +551,7 @@ public:
     }
 
     const Policy& policy() const { return policy_; }
+    float chatterAttenuation() const { return chatter_att_; }
 #ifdef HOVER_RL_TEST_HOOKS
     float test_v_override = __builtin_nanf("");
 #endif
@@ -530,14 +581,18 @@ private:
         prev_q_head_deg_ = s.q_head_deg;
         q_head_seen_ = true;
         head_motion_hold_s_ = 0.0f;
+        chatter_init_ = false;
+        c_hf_env_ = c_lf_env_ = dq_hf_env_ = 0.0f;
     }
 
-    static void updateWheel(float counts, int64_t us, float& prev_cnt, int64_t& prev_us, bool& seen, float& vf, float alpha) {
+    static void updateWheel(float counts, int64_t us, float& prev_cnt, int64_t& prev_us, bool& seen, float& vf,
+                            float alpha_fixed, float tau_s) {
         if (us == prev_us) return;
         if (seen && us != 0) {
             const float dtw = (float)(us - prev_us) * 1e-6f;
             const float dc = counts - prev_cnt;
-            if (dtw > 0.010f && dtw < 0.25f && fabsf(dc) < kWheelCountJump) {
+            if (dtw > 0.008f && dtw < 0.25f && fabsf(dc) < kWheelCountJump) {
+                const float alpha = (tau_s > 0.0f) ? (dtw / (tau_s + dtw)) : alpha_fixed;
                 vf = (1.0f - alpha) * vf + alpha * (kMetersPerCount * dc / dtw);
             }
         }
@@ -587,6 +642,9 @@ private:
     int ring_head_ = 0, ring_n_ = 0;
     float ring_dt_acc_ = 0.0f;
     float cl_ = 0.0f;              // 补偿的输入（共模力矩需求的慢部分）
+    bool chatter_init_ = false;
+    float c_slow_ = 0.0f, c_dc_ = 0.0f, c_hf_env_ = 0.0f, c_lf_env_ = 0.0f;
+    float dq_lp_ = 0.0f, dq_hf_env_ = 0.0f, chatter_att_ = 0.0f;
     bool stood_ = false;           // 这次起步已经报过“站稳了”
     int64_t stand_since_us_ = 0;   // 首个连续稳定样本的时间。
     int64_t settle_until_us_ = 0;  // 停止命令之后位置目标跟着机器人走，直到这个时刻（0 = 不在这个状态）
