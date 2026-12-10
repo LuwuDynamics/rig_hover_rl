@@ -327,9 +327,19 @@ static constexpr float kRotateLeadMaxDeg = 200.0f;
 static void RlClearBlock();      // defined with the RL controller below
 static void GestureUserMotion(); // defined with the gesture player below
 
+enum class MoveGateCmd : uint8_t { kNone = 0, kStart, kStop };
+static hover_rl::PitchZeroTrimEstimator s_pitch_trim;
+static hover_rl::MoveTrimGate s_move_gate;
+static float s_pitch_trim_log = 0.0f;
+static portMUX_TYPE s_move_gate_mux = portMUX_INITIALIZER_UNLOCKED;
+static MoveGateCmd s_move_gate_cmd = MoveGateCmd::kNone;
+
 void RobotAddMove(float meters) {
     GestureUserMotion();
+    portENTER_CRITICAL(&s_move_gate_mux);
     stable_pos = Clip(stable_pos + meters, wheel_x - kMoveLeadMaxM, wheel_x + kMoveLeadMaxM);
+    s_move_gate_cmd = MoveGateCmd::kStart;
+    portEXIT_CRITICAL(&s_move_gate_mux);
 }
 
 void RobotAddRotate(float degrees) {
@@ -341,7 +351,10 @@ void RobotAddRotate(float degrees) {
 
 void RobotStopMotion() {
     GestureUserMotion();
+    portENTER_CRITICAL(&s_move_gate_mux);
     stable_pos = wheel_x;
+    s_move_gate_cmd = MoveGateCmd::kStop;
+    portEXIT_CRITICAL(&s_move_gate_mux);
     stable_yaw = yaw - q_head;
     vx = 0.0f;
     vyaw = 0.0f;
@@ -355,7 +368,10 @@ static void update_state(const ImuAttitude& sample) {
     const char* unload_why = "other";
     wheel_x = (wheel1_x+wheel2_x)/2.0/1024.0*3.1415*0.06;
     wheek_vx = (wheel1_vel + wheel2_vel)/ 2.0;
-    if(fabsf(pitch) > 15.0f){
+    const bool rl_start = (rl_mode == RL_MODE_RL);
+    const float imu_zero_eff = imu_zero + s_pitch_trim.trimDeg();
+    const float pitch_rel_stable = rl_start ? (pitch - imu_zero_eff) : pitch;
+    if(fabsf(pitch_rel_stable) > 15.0f){
         stable_time = esp_timer_get_time()/1000.0;
     }
     if((esp_timer_get_time()/1000.0-stable_time>1000)&&stable_flag == 0){
@@ -363,10 +379,12 @@ static void update_state(const ImuAttitude& sample) {
     }
 
     if(stable_flag == 0){
+        portENTER_CRITICAL(&s_move_gate_mux);
         stable_pos = wheel_x;
-
+        s_move_gate_cmd = MoveGateCmd::kStop;
+        portEXIT_CRITICAL(&s_move_gate_mux);
     }
-    if((fabsf(stable_pos - wheel_x) > 0.5f || fabsf(pitch) > 30.0f) && stable_flag){
+    if((fabsf(stable_pos - wheel_x) > 0.5f || fabsf(pitch_rel_stable) > 30.0f) && stable_flag){
         stable_flag = 0;
     }
 
@@ -382,9 +400,8 @@ static void update_state(const ImuAttitude& sample) {
     const bool fallen_pose = (fabsf(pitch) >= 60.0f || fabsf(roll) >= 40.0f);
     // Starting to balance needs the robot roughly upright for 1.5 s. A person holding it is never exactly vertical, so the RL policy (trained with random
     // initial tilts of this size) accepts +-15 deg around the balance point; the original LQR keeps +-7 deg.
-    const bool rl_start = (rl_mode == RL_MODE_RL);
     const float upright_tol_deg = rl_start ? 15.0f : 7.0f;
-    const bool upright_pose = (fabsf(pitch - (rl_start ? imu_zero : 0.0f)) < upright_tol_deg && fabsf(roll) < upright_tol_deg);
+    const bool upright_pose = (fabsf(pitch - (rl_start ? imu_zero_eff : 0.0f)) < upright_tol_deg && fabsf(roll) < upright_tol_deg);
     const int64_t now_us = esp_timer_get_time();
 
     // A recovered stream can arrive between two control ticks. Its new start
@@ -590,7 +607,7 @@ static float GestureStep(int64_t now_us, bool rl_balancing) {
     GestureCtx ctx;
     ctx.now_us = now_us;
     ctx.balancing = rl_balancing;
-    ctx.lean_deg = pitch - imu_zero;        // physical lean, without the gesture's own bias
+    ctx.lean_deg = pitch - (imu_zero + (rl_mode == RL_MODE_RL ? s_pitch_trim.trimDeg() : 0.0f));        // physical lean, without the gesture's own bias
     ctx.dq_dps = dq;
     ctx.v_wheel = s_gesture_v;
     ctx.joystick = fabsf(vx) > 0.5f || fabsf(vyaw) > 0.5f;
@@ -629,7 +646,10 @@ static float GestureStep(int64_t now_us, bool rl_balancing) {
                 stable_yaw += g.ev[i].value;
                 yaw_ctrl_time = esp_timer_get_time() / 1000.0;
             } else if (g.ev[i].kind == GestureEvent::kMove) {
+                portENTER_CRITICAL(&s_move_gate_mux);
                 stable_pos = Clip(stable_pos + g.ev[i].value, wheel_x - kMoveLeadMaxM, wheel_x + kMoveLeadMaxM);
+                s_move_gate_cmd = MoveGateCmd::kStart;
+                portEXIT_CRITICAL(&s_move_gate_mux);
             }
         }
         if (g.head_on && s_gesture_drives_head) {
@@ -644,7 +664,10 @@ static float GestureStep(int64_t now_us, bool rl_balancing) {
                 s_gs.cancels++;
                 s_gs.last_cancel = (int)g.cancelled;
                 if (GestureNeedsBalance(g.id) && g.cancelled != GestureCancel::kJoystick && g.cancelled != GestureCancel::kUserMotion) {
+                    portENTER_CRITICAL(&s_move_gate_mux);
                     stable_pos = wheel_x;               // drop what is left of the gesture's move / rotate targets (the joystick / the user's own command keeps its say)
+                    s_move_gate_cmd = MoveGateCmd::kStop;
+                    portEXIT_CRITICAL(&s_move_gate_mux);
                     stable_yaw = yaw - q_head;
                 }
                 ESP_LOGW("ROBOT_GESTURE", "%s cancelled after %.1f s: %s (lean %.1f deg, speed %.2f m/s, battery %.1f V)", info.name, (double)g.t_s,
@@ -742,11 +765,16 @@ static void RlApply(const ImuAttitude& sample) {
     const bool balancing = (robot_state == 1) && isIMUInit && control_mode == 0;
     if ((mode != RL_MODE_RL && mode != RL_MODE_SHADOW) || !balancing) {
         GestureStep(now_us, false);      // head-only gestures also run while carried
+        portENTER_CRITICAL(&s_move_gate_mux);
         if (mode == RL_MODE_RL) {
             // Not balancing (lying, held in a hand, lifted, after a guard stop): the position and heading targets follow the robot, so that it stands
             // where it is put down instead of walking back to where it was picked up (the wheels spin when it is lifted, wheel_x jumps, and the old
             // stable_pos stays valid as long as the pitch stays within 30 deg), or turning back to an old rotate target (kept 14 s in RL mode).
             stable_pos = wheel_x;
+        }
+        s_move_gate_cmd = MoveGateCmd::kNone;
+        portEXIT_CRITICAL(&s_move_gate_mux);
+        if (mode == RL_MODE_RL) {
             stable_yaw = yaw - q_head;
             yaw_ctrl_time = 0.0f;
         }
@@ -754,6 +782,8 @@ static void RlApply(const ImuAttitude& sample) {
         s_rl.reset();       // keep the estimators clean: the next start is a fresh start
         s_head_mount.resetQuiet();
         s_gyro_bias.resetQuiet();
+        s_pitch_trim.resetHold();
+        s_move_gate.reset();
         s_rl_prev_mode = mode;
         RlPublish(st);
         return;
@@ -761,6 +791,17 @@ static void RlApply(const ImuAttitude& sample) {
     if (mode != s_rl_prev_mode) {
         if (mode == RL_MODE_RL) {
             s_rl.reset();   // shadow/LQR -> RL: restart the 0.25 s hand-over ramp
+            s_pitch_trim.resetHold();
+            float cur_target = 0.0f;
+            portENTER_CRITICAL(&s_move_gate_mux);
+            cur_target = stable_pos;
+            portEXIT_CRITICAL(&s_move_gate_mux);
+            if (s_rl_prev_mode != RL_MODE_SHADOW) {
+                s_move_gate.reset();
+            }
+            if (fabsf(cur_target - wheel_x) > hover_rl::MoveTrimGate::kArriveLeadM) {
+                s_move_gate.start();
+            }
         }
         s_rl_prev_mode = mode;
     }
@@ -794,13 +835,30 @@ static void RlApply(const ImuAttitude& sample) {
     sig.yaw_rate_dps = sample.yaw_rate_dps;
     sig.yaw_deg = sample.yaw;
     sig.q_head_deg = q_head;
-    sig.imu_zero_deg = imu_zero + gesture_bias;
+    const float pitch_trim_deg = (mode == RL_MODE_RL) ? s_pitch_trim.trimDeg() : 0.0f;
+    sig.imu_zero_deg = imu_zero + pitch_trim_deg + gesture_bias;
     sig.wheel1_counts = w1x;
     sig.wheel2_counts = w2x;
     sig.wheel1_us = w1us;
     sig.wheel2_us = w2us;
+    MoveGateCmd move_cmd = MoveGateCmd::kNone;
+    float target_pos = 0.0f;
+    portENTER_CRITICAL(&s_move_gate_mux);
+    target_pos = stable_pos;
+    move_cmd = s_move_gate_cmd;
+    s_move_gate_cmd = MoveGateCmd::kNone;
+    portEXIT_CRITICAL(&s_move_gate_mux);
     sig.wheel_x_m = wheel_x;
-    sig.stable_pos_m = stable_pos;
+    sig.stable_pos_m = target_pos;
+    st.lead_m = target_pos - wheel_x;
+    if (move_cmd == MoveGateCmd::kStart) {
+        if (fabsf(target_pos - wheel_x) > hover_rl::MoveTrimGate::kArriveLeadM) {
+            s_rl.clearSettle();
+        }
+        s_move_gate.start();
+    } else if (move_cmd == MoveGateCmd::kStop) {
+        s_move_gate.stop(wheel_x, s_rl.policy().speedErrorIntegral());
+    }
     sig.stable_yaw_deg = stable_yaw;
     sig.joy_vx = vx;
     sig.joy_vyaw = vyaw;
@@ -872,6 +930,28 @@ static void RlApply(const ImuAttitude& sample) {
             ESP_LOGW("ROBOT_RL", "online gyro rp bias: gx=%.2f gz=%.2f dps", (double)bx, (double)bz);
         }
     }
+    const bool wheel_test_active = (now_us < motor11_test_until_us) || (now_us < motor21_test_until_us);
+    const bool move_paused = o.run
+        ? s_move_gate.update(st.dt_ms * 1e-3f, true, o.cancel_move || o.gave_up, o.reanchor || wheel_test_active,
+                             sig.stable_pos_m - sig.wheel_x_m, o.v_cmd, o.v_wheel, sig.wheel_x_m,
+                             s_rl.policy().speedErrorIntegral())
+        : s_move_gate.paused();
+    const bool trim_eligible = mode == RL_MODE_RL && o.run && !o.stop && !o.latched && o.ramp >= 1.0f &&
+        !s_gs.active && !move_paused && !wheel_test_active &&
+        fabsf(sig.joy_vx) < 0.5f && fabsf(sig.joy_vyaw) < 0.5f &&
+        fabsf(o.r_cmd) < 0.10f &&
+        !o.reanchor && !o.cancel_move && !o.gave_up &&
+        fabsf(sample.roll) < 12.0f && fabsf(sample.pitch_rate_dps) < 35.0f && fabsf(sample.yaw_rate_dps) < 40.0f;
+    if (s_pitch_trim.update(st.dt_ms * 1e-3f, trim_eligible,
+                            s_rl.policy().speedErrorIntegral(),
+                            o.pitch_rad * 57.29578f)) {
+        const float tr = s_pitch_trim.trimDeg();
+        if (fabsf(tr - s_pitch_trim_log) >= 0.5f) {
+            s_pitch_trim_log = tr;
+            ESP_LOGW("ROBOT_RL", "online pitch zero trim: %.2f deg (eff imu_zero=%.2f deg, ev=%.3f)",
+                     (double)tr, (double)(imu_zero + tr), (double)s_rl.policy().speedErrorIntegral());
+        }
+    }
     st.quiet_since_us = quiet_since_us;
     st.measured_pitch_deg = sig.pitch_deg;
     st.active = 1;
@@ -910,11 +990,18 @@ static void RlApply(const ImuAttitude& sample) {
 
     if (mode == RL_MODE_RL) {
         if (o.reanchor) {            // joystick (vx / vyaw) in use: hold wherever the robot ends up
+            portENTER_CRITICAL(&s_move_gate_mux);
             stable_pos = wheel_x;
+            s_move_gate_cmd = MoveGateCmd::kNone;
+            portEXIT_CRITICAL(&s_move_gate_mux);
             stable_yaw = yaw - q_head;
         }
         if (o.cancel_move) {         // blocked: give the move up (the heading target stays)
-            stable_pos = wheel_x;
+            portENTER_CRITICAL(&s_move_gate_mux);
+            if (s_move_gate_cmd == MoveGateCmd::kNone) {
+                stable_pos = wheel_x;
+            }
+            portEXIT_CRITICAL(&s_move_gate_mux);
         }
         if (o.stop) {
             xSemaphoreTake(stand_event, 0);
@@ -1010,8 +1097,8 @@ static void UpdateWheelTorque() {
         {
             // 离散 LQR 全状态反馈: u = -K·x, Ts≈6ms (robot_control 周期)
             // x1 位置误差(m)  x2 速度误差(m/s)  x3 俯仰误差(deg)  x4 俯仰角速度(deg/s)
-            // imu.cc 已在头部系内扣除三维安装倾角后再按 q_head 投影到机身系，pitch_ref 直接取 imu_zero
-            const float pitch_ref = imu_zero;
+            // imu.cc 已在头部系内扣除三维安装倾角后再按 q_head 投影到机身系；RL 模式下同步使用修正后的平衡零位，避免 0.25 s 过渡混入 LQR 时突跳
+            const float pitch_ref = (rl_mode == RL_MODE_RL) ? (imu_zero + s_pitch_trim.trimDeg()) : imu_zero;
             lqr_x  = wheel_x - stable_pos;
             lqr_vx = wheek_vx - vx;
             lqr_q  = pitch - pitch_ref;

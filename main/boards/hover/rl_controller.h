@@ -240,6 +240,14 @@ public:
     }
     bool latched() const { return latched_; }
     void clearBlock() { clear_block_req_.store(true); }   // 停止命令时调用（别的任务）：下一次按下前进键不再被上一次的“挡住”拦着
+    void clearSettle() {                                  // 新移动指令到达时调用（控制循环内）：结束上次停止后的等待窗，不误清短距离新目标
+        if (clear_block_req_.exchange(false)) {
+            block_dir_ = 0.0f;
+            block_until_us_ = 0;
+        }
+        settle_until_us_ = 0;
+        settle_calm_t_ = 0.0f;
+    }
     void clearIntegrals() { policy_.clearPositionIntegrals(); }   // 停止命令时调用：撞墙/按住前进时积出来的推力不要再带到松手之后
 
     Output step(const Signals& s) {

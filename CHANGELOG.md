@@ -1,5 +1,17 @@
 # Changelog
 
+## 3.8.9 · 2026-12-10
+
+### 中文
+
+- RL 平衡时，如果速度误差积分持续偏大且没有主动移动或摇杆指令，控制器会自动微调俯仰平衡零位（最高 ±12°），并在本次开机期间保持。用于消除个别机器因加速度计板级零偏或重心公差导致的持续单向溜车和反向遥控吃力。
+- 直立与稳定判定、起步过渡、站稳提示和机身动作同步使用修正后的俯仰平衡零位；主动移动未稳定到位前、旋转、遥控、动作播放、单轮测试和顶墙受阻期间暂停微调，正常机器保持零位不变；同时修复停车稳定等待期间新下发 1–2 cm 短距离移动指令被清零的问题。
+
+### English
+
+- While balancing in RL mode without active move commands or joystick input, Hover gradually trims its pitch balance zero (up to ±12°) when a sustained speed-error integral persists, and keeps the trim for the rest of the power cycle. This resolves continuous one-way drift and weak reverse response on units with larger accelerometer zero-g offset or center-of-mass variation.
+- Upright/stability checks, startup handover, stand-ready cues, and body gestures use the trimmed balance zero. Trimming pauses until move targets settle (or are cancelled/stopped) and during rotation, joystick control, gestures, wheel-motor tests, and obstacle stalls, leaving nominal units unchanged; new short (1–2 cm) move commands issued right after a stop are also preserved instead of cleared during the stop-settle window.
+
 ## 3.8.8 · 2026-11-30
 
 ### 中文

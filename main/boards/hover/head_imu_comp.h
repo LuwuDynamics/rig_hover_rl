@@ -236,4 +236,223 @@ private:
     float learned_s_ = 0.0f;
 };
 
+// Online pitch balance-zero trim for units whose accelerometer board-level zero-g offset
+// (QMI8658A spec: ±100 mg = ±5.7 deg) plus mechanical/CoM tolerances shift their true
+// upright pitch far away from the hardcoded imu_zero (4.0 deg).
+//
+// When |imu_zero - pitch_eq| exceeds ~7.5 deg, the RL policy's speed-error integral ev_int
+// saturates at ±0.25 and the robot walks continuously in one direction (even resisting
+// opposite joystick commands). When standing freely without user motion commands, a
+// persistent |ev_int| > kEvDeadband with opposite-signed pitch_rel_deg uniquely indicates
+// a static pitch-zero error; slowly integrating trim_deg pulls imu_zero_eff toward the
+// true physical balance pitch so ev_int unsaturates back near 0.
+//
+// Normal units (|ev_int| <= 0.07) keep trim_deg == 0.00 deg untouched.
+// Preserves learned trim across pickups/restarts; resetHold() only clears the hold timer.
+class PitchZeroTrimEstimator {
+public:
+    static constexpr float kMaxTrimDeg = 12.0f;
+    static constexpr float kEvDeadband = 0.07f;
+    static constexpr float kMinHoldS = 0.45f;
+    static constexpr float kRateDegPerM = 10.0f;
+    static constexpr float kMaxPitchRelDeg = 20.0f;
+
+    static float ClampTrim(float deg) {
+        if (deg < -kMaxTrimDeg) return -kMaxTrimDeg;
+        if (deg > kMaxTrimDeg) return kMaxTrimDeg;
+        return deg;
+    }
+
+    bool update(float dt_s, bool eligible, float ev_int, float pitch_rel_deg) {
+        if (!eligible || dt_s <= 0.0f || dt_s > 0.1f ||
+            !__builtin_isfinite(ev_int) || !__builtin_isfinite(pitch_rel_deg)) {
+            hold_s_ = 0.0f;
+            hold_sign_ = 0;
+            return false;
+        }
+        if (fabsf(pitch_rel_deg) >= kMaxPitchRelDeg) {
+            hold_s_ = 0.0f;
+            hold_sign_ = 0;
+            return false;
+        }
+        const float ev_excess = ev_int > kEvDeadband
+            ? (ev_int - kEvDeadband)
+            : (ev_int < -kEvDeadband ? (ev_int + kEvDeadband) : 0.0f);
+        // Require sign consistency: pitch_rel < 0 -> ev_int > 0 (trim moves negative toward pitch);
+        // pitch_rel > 0 -> ev_int < 0 (trim moves positive toward pitch). Never move away from pitch.
+        if (ev_excess == 0.0f || pitch_rel_deg * ev_int >= 0.0f) {
+            hold_s_ = 0.0f;
+            hold_sign_ = 0;
+            return false;
+        }
+        const int sign = ev_excess > 0.0f ? 1 : -1;
+        if (sign != hold_sign_) {
+            hold_sign_ = sign;
+            hold_s_ = 0.0f;
+        }
+        hold_s_ += dt_s;
+        if (hold_s_ < kMinHoldS) {
+            return false;
+        }
+        const float next = ClampTrim(trim_deg_ - kRateDegPerM * ev_excess * dt_s);
+        if (next == trim_deg_) {
+            return false;
+        }
+        trim_deg_ = next;
+        return true;
+    }
+
+    void resetHold() {
+        hold_s_ = 0.0f;
+        hold_sign_ = 0;
+    }
+
+    void reset() {
+        trim_deg_ = 0.0f;
+        resetHold();
+    }
+
+    float trimDeg() const { return trim_deg_; }
+
+private:
+    float trim_deg_ = 0.0f;
+    float hold_s_ = 0.0f;
+    int hold_sign_ = 0;
+};
+
+// State-based move/windup gate for PitchZeroTrimEstimator.
+//
+// Pauses online pitch-zero learning whenever a user or gesture move target is still
+// unfinished (regardless of duration — no fixed timeout that can expire while pushing an
+// obstacle or executing a long walk) and resumes only after the robot settles inside the
+// target tolerance with low wheel speed for kArriveHoldS, or the move is cancelled / stopped.
+// Also holds off learning if residual ev_int windup from a blocked move or joystick push
+// remains pinned against an obstacle after release, clearing once ev_int unwinds or the
+// robot moves freely in the drift direction.
+class MoveTrimGate {
+public:
+    static constexpr float kArriveLeadM = 0.005f;        // matches RlController::Config::nav_deadband_m
+    static constexpr float kArriveVCmdMS = 0.003f;       // matches RlController follow_ settle threshold
+    static constexpr float kArriveVWheelMS = 0.02f;      // matches RlController stall settle calm speed
+    static constexpr float kArriveHoldS = 0.25f;         // must stay settled inside tolerance before resuming trim
+    static constexpr float kWindupEvDeadband = PitchZeroTrimEstimator::kEvDeadband;
+    static constexpr float kFreeDriftUnlockM = 0.08f;    // free travel in ev_int direction proves not wall-pinned
+
+    void start() {
+        active_ = true;
+        arrive_s_ = 0.0f;
+        stop_settling_ = false;
+        windup_sign_ = 0;
+    }
+
+    void stop(float wheel_x_m, float ev_int) {
+        if (active_ || was_reanchored_) {
+            stop_settling_ = true;
+            arrive_s_ = 0.0f;
+            latchWindup(wheel_x_m, ev_int);
+        }
+    }
+
+    void reset() {
+        active_ = false;
+        arrive_s_ = 0.0f;
+        was_reanchored_ = false;
+        stop_settling_ = false;
+        windup_sign_ = 0;
+        release_x_m_ = 0.0f;
+    }
+
+    // Call once per control cycle after RlController::step() when o.run is true.
+    // Returns true while pitch-zero trim should remain paused.
+    bool update(float dt_s, bool balancing, bool cancelled, bool reanchored,
+                float lead_m, float v_cmd_m_s, float v_wheel_m_s,
+                float wheel_x_m, float ev_int) {
+        if (!balancing) {
+            reset();
+            return false;
+        }
+        if (reanchored) {
+            active_ = false;
+            arrive_s_ = 0.0f;
+            was_reanchored_ = true;
+            windup_sign_ = 0;
+            return true;
+        }
+        if (was_reanchored_) {
+            was_reanchored_ = false;
+            if (cancelled) {
+                stop_settling_ = true;
+            } else {
+                active_ = true;
+                arrive_s_ = 0.0f;
+            }
+        }
+        if (cancelled) {
+            active_ = false;
+            arrive_s_ = 0.0f;
+            return true;
+        }
+        if (stop_settling_) {
+            stop_settling_ = false;
+            active_ = true;
+            arrive_s_ = 0.0f;
+            latchWindup(wheel_x_m, ev_int);
+        }
+        if (active_) {
+            const bool dt_ok = __builtin_isfinite(dt_s) && dt_s > 0.0f && dt_s <= 0.1f;
+            const bool arrived_now = dt_ok &&
+                __builtin_isfinite(lead_m) && __builtin_isfinite(v_cmd_m_s) && __builtin_isfinite(v_wheel_m_s) &&
+                fabsf(lead_m) <= kArriveLeadM &&
+                fabsf(v_cmd_m_s) <= kArriveVCmdMS &&
+                fabsf(v_wheel_m_s) <= kArriveVWheelMS;
+            if (arrived_now) {
+                arrive_s_ += dt_s;
+                if (arrive_s_ >= kArriveHoldS) {
+                    active_ = false;
+                    arrive_s_ = 0.0f;
+                    latchWindup(wheel_x_m, ev_int);
+                } else {
+                    return true;
+                }
+            } else {
+                arrive_s_ = 0.0f;
+                return true;
+            }
+        }
+        if (windup_sign_ != 0) {
+            const float signed_ev = ev_int * (float)windup_sign_;
+            const float free_drift = (wheel_x_m - release_x_m_) * (float)windup_sign_;
+            if (!__builtin_isfinite(ev_int) || !__builtin_isfinite(wheel_x_m) ||
+                signed_ev <= kWindupEvDeadband || free_drift >= kFreeDriftUnlockM) {
+                windup_sign_ = 0;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool active() const { return active_; }
+    bool windupHeld() const { return windup_sign_ != 0; }
+    bool paused() const { return active_ || was_reanchored_ || stop_settling_ || windup_sign_ != 0; }
+
+private:
+    void latchWindup(float wheel_x_m, float ev_int) {
+        if (__builtin_isfinite(ev_int) && __builtin_isfinite(wheel_x_m) &&
+            fabsf(ev_int) > kWindupEvDeadband) {
+            windup_sign_ = ev_int > 0.0f ? 1 : -1;
+            release_x_m_ = wheel_x_m;
+        } else {
+            windup_sign_ = 0;
+        }
+    }
+
+    bool active_ = false;
+    float arrive_s_ = 0.0f;
+    bool was_reanchored_ = false;
+    bool stop_settling_ = false;
+    int windup_sign_ = 0;
+    float release_x_m_ = 0.0f;
+};
+
 }  // namespace hover_rl

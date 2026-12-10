@@ -331,6 +331,273 @@ int main() {
         assert(rl.chatterAttenuation() == 0.0f);
     }
 
+    // 9) PitchZeroTrimEstimator: deadband immunity, hold gate, sign consistency, clamp, and pickup preservation.
+    {
+        hover_rl::PitchZeroTrimEstimator pzt;
+        assert(pzt.trimDeg() == 0.0f);
+        // 9a) Normal unit (|ev_int| <= 0.07): never adapts.
+        for (int k = 0; k < 500; ++k) {
+            assert(!pzt.update(0.0065f, true, 0.05f, -3.0f));
+        }
+        assert(pzt.trimDeg() == 0.0f);
+        // 9b) Brief spike (< 0.45 s hold time) never adapts.
+        for (int k = 0; k < 50; ++k) {
+            assert(!pzt.update(0.0065f, true, 0.25f, -8.5f));
+        }
+        assert(pzt.trimDeg() == 0.0f);
+        // 9c) Sign inconsistency (ev > 0 with pitch_rel > 0) is rejected.
+        for (int k = 0; k < 200; ++k) {
+            assert(!pzt.update(0.0065f, true, 0.25f, +3.0f));
+        }
+        assert(pzt.trimDeg() == 0.0f);
+        // 9d) Persistent negative-offset saturation (ev=+0.25, pitch_rel=-8.5) moves trim negatively.
+        int moved = 0;
+        for (int k = 0; k < 400; ++k) {
+            if (pzt.update(0.0065f, true, 0.25f, -8.5f - pzt.trimDeg())) ++moved;
+        }
+        assert(moved > 100);
+        assert(pzt.trimDeg() < -3.0f && pzt.trimDeg() >= -hover_rl::PitchZeroTrimEstimator::kMaxTrimDeg);
+        // 9e) resetHold() preserves learned trim across pickups, reset() clears it.
+        const float learned = pzt.trimDeg();
+        pzt.resetHold();
+        assert(pzt.trimDeg() == learned);
+        // 9f) Clamps cleanly at ±kMaxTrimDeg on extreme sustained bias.
+        for (int k = 0; k < 2000; ++k) {
+            pzt.update(0.0065f, true, 0.25f, -18.0f);
+        }
+        assert(fabsf(pzt.trimDeg() - (-hover_rl::PitchZeroTrimEstimator::kMaxTrimDeg)) < 1e-4f);
+        pzt.reset();
+        assert(pzt.trimDeg() == 0.0f);
+        for (int k = 0; k < 2000; ++k) {
+            pzt.update(0.0065f, true, -0.25f, +18.0f);
+        }
+        assert(fabsf(pzt.trimDeg() - hover_rl::PitchZeroTrimEstimator::kMaxTrimDeg) < 1e-4f);
+    }
+
+    // 10) MoveTrimGate: state-based move lifecycle, overshoot settle, & wall-pinned windup protection.
+    {
+        hover_rl::MoveTrimGate gate;
+        hover_rl::PitchZeroTrimEstimator pzt;
+        constexpr float dt = 0.0065f;
+        assert(!gate.active() && !gate.windupHeld() && !gate.paused());
+
+        // 10a) Blocked forward move lasting 20 s (far beyond the old 6 s timeout) at lead=3.5 cm
+        //      (below stall_v_cmd so stall guard does not fire): trim must stay strictly 0.00 deg.
+        gate.start();
+        assert(gate.active());
+        for (int k = 0; k < 3100; ++k) {  // ~20.15 s at 6.5 ms
+            const bool paused = gate.update(dt, true, false, false, +0.035f, +0.045f, 0.0f, 0.165f, -0.25f);
+            assert(paused);
+            pzt.update(dt, !paused, -0.25f, +5.0f);
+        }
+        assert(gate.active());
+        assert(pzt.trimDeg() == 0.0f);
+
+        // 10b) Overshoot-and-blocked & mid-move target-change replay:
+        //      (1) robot passes through ±5 mm while wheels are still moving (+0.05 m/s), coasts 3 cm past
+        //          target (lead=-0.030 m), and is blocked trying to reverse (v_cmd=-0.0375) for 20 s.
+        //      (2) mid-move target change landing right on wheel_x (e.g. +5 cm then at 3 cm add -2 cm -> lead=0)
+        //          while wheels are still moving MUST keep gate active until settled, not clear immediately.
+        gate.start();  // mid-move target lands at lead=0 while wheels still moving
+        for (int k = 0; k < 15; ++k) {  // ~0.10 s crossing ±5 mm while still moving
+            assert(gate.update(dt, true, false, false, 0.0f - 0.0006f * k, +0.002f, +0.05f, 0.030f + 0.0006f * k, 0.01f));
+        }
+        assert(gate.active());
+        for (int k = 0; k < 3100; ++k) {  // 20 s blocked 3 cm past target trying to reverse
+            const bool paused = gate.update(dt, true, false, false, -0.030f, -0.0375f, 0.0f, 0.060f, +0.25f);
+            assert(paused);
+            pzt.update(dt, !paused, +0.25f, -4.5f);
+        }
+        assert(gate.active());
+        assert(pzt.trimDeg() == 0.0f);
+
+        // 10c) Huge dt spike (0.5 s) inside tolerance cannot complete arrival in one tick;
+        //      normal settling inside ±5 mm with low wheel speed for >= 0.25 s clears active()
+        //      and latches any residual windup until ev_int unwinds.
+        assert(gate.update(0.5f, true, false, false, +0.002f, 0.0f, 0.0f, 0.198f, -0.24f));
+        assert(gate.active());
+        for (int k = 0; k < 35; ++k) {  // 0.2275 s < 0.25 s -> still active
+            assert(gate.update(dt, true, false, false, +0.003f, +0.001f, +0.01f, 0.197f, -0.24f));
+        }
+        assert(gate.active());
+        for (int k = 0; k < 5; ++k) {   // crosses 0.25 s hold -> completes and latches residual windup
+            assert(gate.update(dt, true, false, false, +0.002f, 0.0f, 0.0f, 0.198f, -0.24f));
+        }
+        assert(!gate.active());
+        assert(gate.windupHeld());
+        assert(!gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.200f, -0.05f));
+        assert(!gate.windupHeld());
+        assert(pzt.trimDeg() == 0.0f);
+
+        // 10d) Blocked backward move lasting 20 s at lead=-2.5 cm: trim stays 0.00 deg.
+        gate.start();
+        for (int k = 0; k < 3100; ++k) {
+            const bool paused = gate.update(dt, true, false, false, -0.025f, -0.030f, 0.0f, 0.025f, +0.25f);
+            assert(paused);
+            pzt.update(dt, !paused, +0.25f, -5.0f);
+        }
+        assert(gate.active());
+        assert(pzt.trimDeg() == 0.0f);
+
+        // 10e) RobotStopMotion() while still moving (coasts past stable_pos and gets blocked)
+        //      and while pinned against obstacle with ev_int=+0.25: trim stays 0.00 deg.
+        gate.stop(0.025f, 0.01f);
+        assert(gate.active());  // does not clear before wheels settle
+        for (int k = 0; k < 500; ++k) {
+            const bool paused = gate.update(dt, true, false, false, -0.030f, -0.0375f, 0.0f, 0.055f, +0.25f);
+            assert(paused);
+            pzt.update(dt, !paused, +0.25f, -4.5f);
+        }
+        assert(pzt.trimDeg() == 0.0f);
+        gate.stop(0.025f, +0.25f);
+        assert(gate.windupHeld());
+        for (int k = 0; k < 1000; ++k) {
+            const bool paused = gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.025f, +0.25f);
+            assert(paused);
+            pzt.update(dt, !paused, +0.25f, -5.0f);
+        }
+        assert(!gate.active() && gate.windupHeld());
+        assert(pzt.trimDeg() == 0.0f);
+        assert(!gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.025f, +0.04f));
+        assert(!gate.paused());
+
+        // 10f) Explicit stop() while ev_int is still small (0.01), followed by 2 s cancelled coasting
+        //      (8.7 cm) during which ev_int grows to +0.11, then stops with 4 deg lean for 18 s (GPT P2):
+        //      stop_settling_ re-checks wheel speed and ev_int after cancelled ends -> trim stays 0.00 deg!
+        gate.start();
+        gate.stop(0.05f, +0.01f);
+        for (int k = 0; k < 310; ++k) {  // ~2.0 s stall_settle_s while coasting 8.7 cm
+            const float x_coast = 0.05f + 0.087f * (float)k / 310.0f;
+            const float ev_coast = 0.01f + 0.10f * (float)k / 310.0f;
+            assert(gate.update(dt, true, true, false, 0.0f, 0.0f, +0.043f, x_coast, ev_coast));
+        }
+        for (int k = 0; k < 2800; ++k) {  // ~18 s stopped at x=0.137 with ev=+0.11, pitch_rel=-4 deg
+            const bool paused = gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.137f, +0.11f);
+            assert(paused);
+            pzt.update(dt, !paused, +0.11f, -4.0f);
+        }
+        assert(!gate.active() && gate.windupHeld());
+        assert(pzt.trimDeg() == 0.0f);
+        assert(!gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.137f, +0.03f));
+        assert(!gate.paused());
+
+        // 10g) Joystick release scenarios (GPT P2):
+        //      (1) Joystick released while wheels are still moving (+0.06 m/s), coasts 3 cm past stable_pos
+        //          and gets blocked trying to reverse (v_cmd=-0.0375) for 20 s -> trim stays 0.00 deg!
+        assert(gate.update(dt, true, false, true, 0.0f, +0.004f, +0.06f, 0.05f, +0.01f));
+        for (int k = 0; k < 15; ++k) {
+            assert(gate.update(dt, true, false, false, -0.002f * k, -0.002f, +0.06f, 0.05f + 0.002f * k, +0.02f));
+        }
+        assert(gate.active());
+        for (int k = 0; k < 3100; ++k) {
+            const bool paused = gate.update(dt, true, false, false, -0.030f, -0.0375f, 0.0f, 0.080f, +0.25f);
+            assert(paused);
+            pzt.update(dt, !paused, +0.25f, -4.5f);
+        }
+        assert(pzt.trimDeg() == 0.0f);
+        //      (2) Joystick push into wall (reanchor=true, ev_int=-0.25), released while still pinned:
+        //          settles 0.25 s then windup guard keeps trim at 0.00 deg for 20 s until ev_int unwinds.
+        assert(gate.update(dt, true, false, true, 0.0f, +0.12f, 0.0f, 0.05f, -0.25f));
+        for (int k = 0; k < 3100; ++k) {
+            const bool paused = gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.05f, -0.25f);
+            assert(paused);
+            pzt.update(dt, !paused, -0.25f, +7.0f);
+        }
+        assert(!gate.active() && gate.windupHeld());
+        assert(pzt.trimDeg() == 0.0f);
+        assert(!gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.05f, -0.02f));
+
+        // 10h) Free-drift unlock after windup latch: robot drifting >= 8 cm in ev_int direction
+        //      unlocks trim cleanly (proves uncalibrated unit on open floor is not pinned).
+        gate.start();
+        for (int k = 0; k < 45; ++k) {  // settle at x=0.21 with ev_int=+0.25 -> latches windup
+            assert(gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.21f, +0.25f));
+        }
+        assert(!gate.active() && gate.windupHeld());
+        assert(!gate.update(dt, true, false, false, -0.10f, -0.07f, +0.08f, 0.30f, +0.25f));
+        for (int k = 0; k < 300; ++k) {
+            const bool paused = gate.update(dt, true, false, false, -0.12f, -0.07f, +0.08f, 0.32f, +0.25f);
+            assert(!paused);
+            pzt.update(dt, !paused, +0.25f, -8.5f - pzt.trimDeg());
+        }
+        assert(pzt.trimDeg() < -2.0f);
+
+        // 10i) Stall cancel clears active() and pauses while cancelled; !balancing resets all state.
+        gate.start();
+        assert(gate.update(dt, true, true, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+        assert(!gate.active());
+        assert(!gate.update(dt, true, false, false, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+        gate.start();
+        assert(!gate.update(dt, false, false, false, +0.20f, +0.07f, +0.05f, 0.0f, -0.25f));
+        assert(!gate.paused());
+    }
+
+    // 11) RlController::clearSettle(): short 1-2 cm move after stop is not dropped by stall_settle_s,
+    //     while natural wheel rebounds without a new move remain anchored and active stall blocks persist.
+    {
+        hover_rl::RlController rl;
+        int64_t now = 1000000;
+        auto make_sig = [&](int64_t us, float x, float sp, float pitch_deg) {
+            hover_rl::Signals s;
+            s.now_us = us;
+            s.imu_ok = true;
+            s.pitch_deg = pitch_deg;
+            s.imu_zero_deg = 4.0f;
+            s.wheel1_counts = s.wheel2_counts = x / hover_rl::RlController::kMetersPerCount;
+            s.wheel1_us = s.wheel2_us = us;
+            s.wheel_x_m = x;
+            s.stable_pos_m = sp;
+            return s;
+        };
+        // Warm up past stall_arm_s = 3.0 s.
+        for (int k = 0; k < 520; ++k) {
+            rl.step(make_sig(now, 0.0f, 0.0f, 4.0f));
+            now += 6500;
+        }
+        // 11a) Stop -> 65 ms later while tilted (not calm) -> natural 1.5 cm rebound stays cancelled.
+        rl.clearBlock();
+        for (int k = 0; k < 10; ++k) {  // 65 ms
+            const auto o = rl.step(make_sig(now, 0.0f, 0.015f, 8.5f));
+            assert(o.run && o.cancel_move);
+            now += 6500;
+        }
+        // 11b) Explicit new +2 cm move arrives 65 ms after stop: clearSettle() preserves it!
+        rl.clearSettle();
+        {
+            const auto o = rl.step(make_sig(now, 0.0f, 0.020f, 8.5f));
+            assert(o.run && !o.cancel_move);
+            assert(o.v_cmd > 0.0f);
+            now += 6500;
+        }
+        // 11c) Stop + new +2 cm move in the SAME control tick: clearSettle() drains pending clearBlock
+        //      without re-arming settle_until_us_.
+        rl.clearBlock();
+        rl.clearSettle();
+        {
+            const auto o = rl.step(make_sig(now, 0.0f, 0.020f, 8.5f));
+            assert(o.run && !o.cancel_move);
+            assert(o.v_cmd > 0.0f);
+            now += 6500;
+        }
+        // 11d) Active wall stall block is NOT cleared by clearSettle() (only clearBlock() clears block_dir_).
+        bool gave_up = false;
+        for (int k = 0; k < 650; ++k) {  // > 3.5 s blocked at x=0 with sp=+0.20 m
+            const auto o = rl.step(make_sig(now, 0.0f, 0.20f, 8.5f));
+            if (o.gave_up) {
+                gave_up = true;
+                now += 6500;
+                break;
+            }
+            now += 6500;
+        }
+        assert(gave_up);
+        rl.clearSettle();
+        {
+            const auto o = rl.step(make_sig(now, 0.0f, 0.20f, 8.5f));
+            assert(o.run && o.cancel_move);  // wall block in +x still active!
+        }
+    }
+
     std::printf("test_head_imu_comp: ALL PASSED\n");
     return 0;
 }
